@@ -3,6 +3,7 @@
 #include <pcl/console/print.h>  //提供pcl自己的打印函数
 
 #include <cstddef>//需要用到std::size_t，这里用它表示容器的大小
+#include <cstdint>
 #include <pcl/point_cloud.h>//提供 pcl::PointXYZ
 #include <pcl/point_types.h>//提供 提供 pcl::PointCloud
 
@@ -10,9 +11,17 @@
 #include <Eigen/Core>//`Eigen::Vector3d` 用来表示三维边界坐标
 #include <pcl/outofcore/outofcore_impl.h>//提供外存八叉树
 
-int main() {
+using DiskContainer =
+pcl::outofcore::OutofcoreOctreeDiskContainer<pcl::PointXYZ>;////DiskContainer写磁盘文件 外存，存的是存pcl::PointXYZ点
+using Octree =
+pcl::outofcore::OutofcoreOctreeBase<DiskContainer, pcl::PointXYZ>;
+//如果是OutofcoreOctreeRamContainer就是放内存
+
+//int返回要把0/1传给调用者，main里只有return1才工作
+int buildIndex(const char* lasPath, const boost::filesystem::path& indexDir)//更改为函数形式lasPath 是要读的 LAS 文件，indexDir 是要写入的索引目录
+{
 	LASreadOpener opener;   //创建一个LASreaderOpener类的opener对象
-	opener.set_file_name(R"(D:\LAS\13_217966_218065_Ocean_proj.las)");
+	opener.set_file_name(lasPath);
 
 	LASreader* reader = opener.open();
 	if (!reader)
@@ -60,20 +69,12 @@ int main() {
 	reader->close();//关闭 LAS 文件
 	delete reader;//释放 new 出来的 LASreader 对象
 
-	const boost::filesystem::path indexDir(
-		R"(D:\LAS\OutofcoreIndex\PointCloudIndexPractice_13_retry)");
-
+	
 	if (boost::filesystem::exists(indexDir))
 	{
 		std::cerr << "Index directory already exists.\n";
 		return 1;
 	}
-
-	using DiskContainer =
-		pcl::outofcore::OutofcoreOctreeDiskContainer<pcl::PointXYZ>;////DiskContainer写磁盘文件 外存，存的是存pcl::PointXYZ点
-	using Octree =
-		pcl::outofcore::OutofcoreOctreeBase<DiskContainer, pcl::PointXYZ>;
-	//如果是OutofcoreOctreeRamContainer就是放内存
 
 	// 创建外存八叉树，指定边界和叶子节点大小
 	const double targetLeafSize = 5.0;
@@ -88,11 +89,54 @@ int main() {
 		const boost::filesystem::path& root_node_name,
 		const std::string& coord_sys);*/
 
-	const auto written = tree.addDataToLeaf(cloud.points);//addtoleaf为octree成员函数， points保存点云的容器，类型为 std::vector<PointT>
-	//把一批点，按位置分到树的各个叶子节点，写成磁盘文件。
+	const auto written = tree.addDataToLeaf_and_genLOD(cloud.points);//把点分到 LOD 各层
 	std::cout << "Points written: " << written << '\n';
 	std::cout << "Tree depth: " << tree.getDepth() << '\n';
 
 	return written == cloud.size() ? 0 : 1;
+}
 
+//查询函数
+Octree::AlignedPointTVector queryPoints(    
+	const Octree& tree,//必须传引用
+	const Eigen::Vector3d& boxMin,
+	const Eigen::Vector3d& boxMax,//查询范围
+	std::uint64_t depth)  
+{
+	Octree::AlignedPointTVector points;
+	tree.queryBBIncludes(boxMin, boxMax, depth, points);//给出包围盒内所有点
+	return points;
+}
+
+
+int main()
+{
+	const char* lasPath = R"(D:\LAS\13_217966_218065_Ocean_proj.las)";
+	const boost::filesystem::path indexDir(
+		R"(D:\LAS\OutofcoreIndex\PointCloudIndexPractice_13_LOD)");
+
+	const auto indexFile = indexDir / "tree.oct_idx";
+
+	if (!boost::filesystem::exists(indexFile))//索引不存在时建树，索引存在时跳过
+	{
+		if (buildIndex(lasPath, indexDir) != 0)
+		{
+			return 1;
+		}
+	}
+
+	Octree tree(indexFile, false);
+
+	Eigen::Vector3d boxMin;
+	Eigen::Vector3d boxMax;
+	tree.getBoundingBox(boxMin, boxMax);
+
+	for (std::uint64_t depth = 0; depth <= tree.getDepth(); ++depth)//循环输出每层深度对应的点数
+	{
+		const auto points = queryPoints(tree, boxMin, boxMax, depth);
+		std::cout << "Depth " << depth << ": "
+			<< points.size() << " points\n";
+	}
+
+	return 0;
 }
